@@ -1,212 +1,166 @@
-
-import os
-from datetime import datetime
-from pathlib import Path
-
+"""PhotoPrinter: live filter tuning and A/B evaluation before thermal printing."""
+from dataclasses import replace
 import cv2
-import numpy as np
 
-# 実行モード
-# demo   : カメラなしでテスト
-# camera : USBカメラ・内蔵カメラ
-MODE = os.getenv("PHOTO_PRINTER_MODE", "demo")
+from config import HEIGHT, IMAGE_PATH, MODE, OUTPUT_DIR, WIDTH
+from image_processing import FILTER_NAMES, PRINT_WIDTHS, ImageSettings, apply_filter
+from photo_storage import save_photo
+from video_source import VideoSource
 
-WIDTH = 640
-HEIGHT = 480
-
-# 保存先フォルダ
-OUTPUT_DIR = Path("output")
-OUTPUT_DIR.mkdir(exist_ok=True)
-
-# ディザリング用8x8行列
-BAYER = np.array([
-    [0, 48, 12, 60, 3, 51, 15, 63],
-    [32, 16, 44, 28, 35, 19, 47, 31],
-    [8, 56, 4, 52, 11, 59, 7, 55],
-    [40, 24, 36, 20, 43, 27, 39, 23],
-    [2, 50, 14, 62, 1, 49, 13, 61],
-    [34, 18, 46, 30, 33, 17, 45, 29],
-    [10, 58, 6, 54, 9, 57, 5, 53],
-    [42, 26, 38, 22, 41, 25, 37, 21]
-], dtype=np.float32)
+WINDOW_NAME = "PhotoPrinter"
 
 
-def generate_demo_frame(frame_count):
-    """カメラの代わりに動くテスト映像を生成"""
-
-    gradient = np.linspace(
-        0, 255, WIDTH, dtype=np.uint8
-    )
-
-    gray = np.tile(gradient, (HEIGHT, 1))
-    frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-
-    # 左右に動く円
-    x = 60 + (frame_count * 4) % (WIDTH - 120)
-
-    cv2.circle(
-        frame, (x, 240), 55,
-        (30, 100, 255), -1
-    )
-
-    cv2.rectangle(
-        frame, (80, 330), (230, 420),
-        (30, 30, 30), -1
-    )
-
-    cv2.putText(
-        frame, "PhotoPrinter TEST",
-        (100, 80),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        1, (255, 255, 255), 2
-    )
-
-    return frame
+def _annotate(gray, label):
+    """Display caption only; never put it into saved pixels."""
+    view = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    cv2.rectangle(view, (0, 0), (view.shape[1], 32), (28, 28, 28), -1)
+    cv2.putText(view, label, (8, 22), cv2.FONT_HERSHEY_SIMPLEX,
+                0.54, (255, 255, 255), 1, cv2.LINE_AA)
+    return view
 
 
-def apply_filter(frame, filter_id):
-    """画像に指定されたフィルターを適用"""
-
-    gray = cv2.cvtColor(
-        frame, cv2.COLOR_BGR2GRAY
-    )
-
-    if filter_id == 1:
-        # 白黒写真
-        return gray
-
-    elif filter_id == 2:
-        # ドット絵風
-        h, w = gray.shape
-
-        small = cv2.resize(
-            gray,
-            (max(1, w // 8), max(1, h // 8)),
-            interpolation=cv2.INTER_AREA
-        )
-
-        return cv2.resize(
-            small, (w, h),
-            interpolation=cv2.INTER_NEAREST
-        )
-
-    elif filter_id == 3:
-        # レシート印刷向けのディザリング
-        h, w = gray.shape
-
-        thresholds = (BAYER + 0.5) * (255 / 64)
-
-        tiled = np.tile(
-            thresholds,
-            ((h + 7) // 8, (w + 7) // 8)
-        )[:h, :w]
-
-        return np.where(
-            gray.astype(np.float32) >= tiled,
-            255, 0
-        ).astype(np.uint8)
-
-    return gray
+def _panel(gray, label, width=350):
+    """Scale only PREVIEW, preserving white/black pixel edges."""
+    h, w = gray.shape
+    shown_h = max(1, round(h * width / w))
+    resized = cv2.resize(gray, (width, shown_h), interpolation=cv2.INTER_NEAREST)
+    return _annotate(resized, label)
 
 
-def save_photo(image):
-    """現在の加工画像を保存"""
+def _side_by_side(panels):
+    """Pad panels to equal height, retaining their aspect ratio."""
+    height = max(p.shape[0] for p in panels)
+    padded = []
+    for panel in panels:
+        pad = height - panel.shape[0]
+        if pad:
+            panel = cv2.copyMakeBorder(panel, 0, pad, 0, 0,
+                                       cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        padded.append(panel)
+    return cv2.hconcat(padded)
 
-    filename = datetime.now().strftime(
-        "photo_%Y%m%d_%H%M%S_%f.png"
-    )
 
-    path = OUTPUT_DIR / filename
+def _preview(frame, selected, settings, view_mode, frame_index):
+    if view_mode == "compare":
+        panels = [
+            _panel(apply_filter(frame, i, settings, frame_index=frame_index), f"{i} {FILTER_NAMES[i]}")
+            for i in (3, 4, 5)
+        ]
+        return _side_by_side(panels)
 
-    if cv2.imwrite(str(path), image):
-        print(f"写真を保存しました: {path}")
-    else:
-        print("写真の保存に失敗しました")
+    if view_mode == "ab":
+        base = apply_filter(frame, 4, settings, baseline=True, frame_index=frame_index)
+        tuned = apply_filter(frame, 4, settings, frame_index=frame_index)
+        return _side_by_side([
+            _panel(base, "Floyd: original"),
+            _panel(tuned, "Floyd: adjusted")
+        ])
+
+    if view_mode == "crt_compare":
+        original = apply_filter(frame, 4, settings, frame_index=frame_index)
+        retro = apply_filter(frame, 6, settings, frame_index=frame_index)
+        return _side_by_side([
+            _panel(original, "4 Floyd-Steinberg"),
+            _panel(retro, "6 Vintage B/W TV")
+        ])
+
+    processed = apply_filter(frame, selected, settings, frame_index=frame_index)
+    # Keep full-resolution pixels for saving; limit enlarged preview to monitor width.
+    label = f"{selected} {FILTER_NAMES[selected]}"
+    return _panel(processed, label, width=min(settings.print_width, 720))
+
+
+def _status(settings, selected, view_mode):
+    return (f"Filter={selected}  View={view_mode}  "
+            f"Brightness={settings.brightness:+d}  Contrast={settings.contrast:.1f}  "
+            f"Sharpness={settings.sharpen:.1f}  CRT={settings.crt_intensity:.2f}  "
+            f"Print={settings.print_width} dots")
 
 
 def main():
-    filter_id = 1
+    source = VideoSource(MODE, WIDTH, HEIGHT, IMAGE_PATH)
+    filter_id = 4  # Previously preferred by the user.
+    settings = ImageSettings()
+    view_mode = "single"
     frame_count = 0
 
-    cap = None
-
-    if MODE == "camera":
-        cap = cv2.VideoCapture(0)
-
-        if not cap.isOpened():
-            raise RuntimeError(
-                "カメラを起動できませんでした"
-            )
-
-    print("PhotoPrinter 起動")
-    print("1: 白黒")
-    print("2: ドット絵")
-    print("3: レシート風")
-    print("SPACE: 写真保存")
-    print("Q: 終了")
+    print("PhotoPrinter stage 4 | mode:", MODE)
+    print("1-6 filter | C: compare 3/4/5 | T: original vs adjusted Floyd")
+    print("V: compare Floyd vs Vintage B/W TV | U/I: CRT intensity -/+")
+    print("A/D: brightness -/+  | Z/X: contrast -/+  | J/K: sharpness -/+")
+    print("W: 384/576-dot output width | R: reset | Space: save | Q/Esc: exit")
+    print(_status(settings, filter_id, view_mode))
 
     try:
         while True:
-
-            if MODE == "demo":
-                frame = generate_demo_frame(frame_count)
-
-            else:
-                ret, frame = cap.read()
-
-                if not ret:
-                    print("映像取得失敗")
-                    break
-
-            # 画像加工
-            processed = apply_filter(
-                frame, filter_id
-            )
-
-            # プレビュー用画像
-            preview = cv2.cvtColor(
-                processed, cv2.COLOR_GRAY2BGR
-            )
-
-            # 操作説明をプレビューに表示
-            cv2.rectangle(
-                preview, (0, 0),
-                (WIDTH, 35), (40, 40, 40), -1
-            )
-
-            cv2.putText(
-                preview,
-                f"FILTER: {filter_id} | 1-3: Change | SPACE: Save | Q: Quit",
-                (10, 23),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.48, (255, 255, 255), 1
-            )
-
-            cv2.imshow("PhotoPrinter", preview)
-
-            key = cv2.waitKey(30) & 0xFF
-
-            if key == ord("1"):
-                filter_id = 1
-
-            elif key == ord("2"):
-                filter_id = 2
-
-            elif key == ord("3"):
-                filter_id = 3
-
-            elif key == 32:
-                save_photo(processed)
-
-            elif key == ord("q"):
+            frame = source.read(frame_count)
+            if frame is None:
+                print("Camera frame unavailable.")
                 break
 
+            image = _preview(frame, filter_id, settings, view_mode, frame_count)
+            cv2.imshow(WINDOW_NAME, image)
+            # Console status is precise; GUI title is for short filter labels only.
+            key = cv2.waitKey(30) & 0xFF
+            changed = False
+            if ord("1") <= key <= ord("6"):
+                filter_id = key - ord("0")
+                view_mode = "single"
+                changed = True
+            elif key in (ord("c"), ord("C")):
+                view_mode = "single" if view_mode == "compare" else "compare"
+                changed = True
+            elif key in (ord("t"), ord("T")):
+                view_mode = "single" if view_mode == "ab" else "ab"
+                changed = True
+            elif key in (ord("v"), ord("V")):
+                view_mode = "single" if view_mode == "crt_compare" else "crt_compare"
+                changed = True
+            elif key in (ord("u"), ord("U")):
+                settings = replace(settings, crt_intensity=round(max(0.0, settings.crt_intensity - 0.25), 2))
+                changed = True
+            elif key in (ord("i"), ord("I")):
+                settings = replace(settings, crt_intensity=round(min(2.0, settings.crt_intensity + 0.25), 2))
+                changed = True
+            elif key in (ord("a"), ord("A")):
+                settings = replace(settings, brightness=max(-80, settings.brightness - 8))
+                changed = True
+            elif key in (ord("d"), ord("D")):
+                settings = replace(settings, brightness=min(80, settings.brightness + 8))
+                changed = True
+            elif key in (ord("z"), ord("Z")):
+                settings = replace(settings, contrast=round(max(0.6, settings.contrast - 0.1), 1))
+                changed = True
+            elif key in (ord("x"), ord("X")):
+                settings = replace(settings, contrast=round(min(2.0, settings.contrast + 0.1), 1))
+                changed = True
+            elif key in (ord("j"), ord("J")):
+                settings = replace(settings, sharpen=round(max(0.0, settings.sharpen - 0.2), 1))
+                changed = True
+            elif key in (ord("k"), ord("K")):
+                settings = replace(settings, sharpen=round(min(1.5, settings.sharpen + 0.2), 1))
+                changed = True
+            elif key in (ord("w"), ord("W")):
+                next_width = PRINT_WIDTHS[1] if settings.print_width == PRINT_WIDTHS[0] else PRINT_WIDTHS[0]
+                settings = replace(settings, print_width=next_width)
+                changed = True
+            elif key in (ord("r"), ord("R")):
+                settings = ImageSettings(print_width=settings.print_width)
+                changed = True
+            elif key == 32:
+                photo = apply_filter(frame, filter_id, settings, frame_index=frame_count)
+                path = save_photo(photo, OUTPUT_DIR)
+                print(f"Saved {photo.shape[1]}x{photo.shape[0]} PNG: {path}")
+            elif key in (ord("q"), ord("Q"), 27):
+                break
+
+            if changed:
+                print(_status(settings, filter_id, view_mode))
             frame_count += 1
-
+    except KeyboardInterrupt:
+        print("Stopped with Ctrl+C")
     finally:
-        if cap is not None:
-            cap.release()
-
+        source.close()
         cv2.destroyAllWindows()
 
 
