@@ -1,10 +1,9 @@
 
+import os
 import cv2
 import numpy as np
 
-# desktop: "demo"
-# laptop:  "camera"
-MODE = "demo"
+MODE = os.getenv("PHOTO_PRINTER_MODE", "demo")
 
 cap = None
 
