@@ -6,6 +6,7 @@ from config import HEIGHT, IMAGE_PATH, MODE, OUTPUT_DIR, WIDTH
 from image_processing import FILTER_NAMES, PRINT_WIDTHS, ImageSettings, apply_filter
 from photo_storage import save_photo
 from video_source import VideoSource
+from time import perf_counter
 
 WINDOW_NAME = "PhotoPrinter"
 
@@ -83,6 +84,9 @@ def main():
     settings = ImageSettings()
     view_mode = "single"
     frame_count = 0
+    fps_start = perf_counter()
+    fps_frames = 0
+    current_fps = 0.0
 
     print("PhotoPrinter stage 4 | mode:", MODE)
     print("1-6 filter | C: compare 3/4/5 | T: original vs adjusted Floyd")
@@ -98,10 +102,37 @@ def main():
                 print("Camera frame unavailable.")
                 break
 
+
             image = _preview(frame, filter_id, settings, view_mode, frame_count)
+
+            # FPS display overlay (preview only)
+            h = image.shape[0]
+            cv2.rectangle(image, (0, h - 30), (150, h), (20, 20, 20), -1)
+            cv2.putText(
+                image, f"FPS: {current_fps:.1f}",
+                (8, h - 9),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                (255, 255, 255), 1, cv2.LINE_AA
+            )
+
             cv2.imshow(WINDOW_NAME, image)
-            # Console status is precise; GUI title is for short filter labels only.
             key = cv2.waitKey(30) & 0xFF
+
+            # Measure FPS over approximately 2 seconds
+            fps_frames += 1
+            elapsed = perf_counter() - fps_start
+
+            if elapsed >= 2.0:
+                current_fps = fps_frames / elapsed
+                print(
+                    f"[FPS] Filter={filter_id} "
+                    f"Width={settings.print_width} "
+                    f"View={view_mode} "
+                    f"FPS={current_fps:.1f}"
+                )
+                fps_start = perf_counter()
+                fps_frames = 0
+
             changed = False
             if ord("1") <= key <= ord("6"):
                 filter_id = key - ord("0")
@@ -156,6 +187,9 @@ def main():
 
             if changed:
                 print(_status(settings, filter_id, view_mode))
+                fps_start = perf_counter()
+                fps_frames = 0
+                current_fps = 0.0
             frame_count += 1
     except KeyboardInterrupt:
         print("Stopped with Ctrl+C")
