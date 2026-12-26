@@ -65,10 +65,32 @@ def _preview(frame, selected, settings, view_mode, frame_index):
             _panel(retro, "6 Vintage B/W TV")
         ])
 
-    processed = apply_filter(frame, selected, settings, frame_index=frame_index)
-    # Keep full-resolution pixels for saving; limit enlarged preview to monitor width.
+
+    # Use a smaller processing width for live CRT preview only.
+    # Saved photos still use the original print_width.
+    preview_settings = settings
+
+    if selected == 6:
+        preview_settings = replace(
+            settings,
+            print_width=256
+        )
+
+    processed = apply_filter(
+        frame,
+        selected,
+        preview_settings,
+        frame_index=frame_index
+    )
+
     label = f"{selected} {FILTER_NAMES[selected]}"
-    return _panel(processed, label, width=min(settings.print_width, 720))
+
+    return _panel(
+        processed,
+        label,
+        width=min(settings.print_width, 720)
+    )
+
 
 
 def _status(settings, selected, view_mode):
