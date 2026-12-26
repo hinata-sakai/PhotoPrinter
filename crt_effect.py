@@ -6,6 +6,20 @@ Return grayscale uint8; the caller can dither it to a 1-bit receipt image.
 import cv2
 import numpy as np
 
+from functools import lru_cache
+
+@lru_cache(maxsize=16)
+def _vignette(h, w, intensity):
+    """Cache CRT edge shading for a fixed size and intensity."""
+    yy = np.linspace(-1, 1, h, dtype=np.float32)[:, None]
+    xx = np.linspace(-1, 1, w, dtype=np.float32)[None, :]
+
+    shade = np.clip(
+        1.0 - 0.075 * intensity * (xx**2 + yy**2),
+        0.7,
+        1.0
+    )
+    return shade
 
 def analog_crt(gray: np.ndarray, intensity: float = 1.0, frame_index: int = 0) -> np.ndarray:
     """Apply slight defocus, signal echo, scanlines, flicker and analog grain.
@@ -24,7 +38,9 @@ def analog_crt(gray: np.ndarray, intensity: float = 1.0, frame_index: int = 0) -
     softened = cv2.GaussianBlur(gray, (0, 0), 0.55 + 0.40 * intensity)
     img = (1.0 - 0.16 * intensity) * img + (0.16 * intensity) * softened
     shift = max(1, round(1.5 * intensity))
-    echo = np.pad(img[:, :-shift], ((0, 0), (shift, 0)), mode="edge")
+    echo = np.empty_like(img)
+    echo[:, :shift] = img[:, :1]
+    echo[:, shift:] = img[:, :-shift]
     img = img * (1 - 0.065 * intensity) + echo * (0.065 * intensity)
 
     # Horizontal CRT scanlines spaced every four print pixels.
@@ -41,9 +57,6 @@ def analog_crt(gray: np.ndarray, intensity: float = 1.0, frame_index: int = 0) -
 
     # Gentle edge shading (CRT screen falloff). No black rounded TV border:
     # this is intended to be printed as a portrait on receipt paper.
-    yy = np.linspace(-1, 1, h, dtype=np.float32)[:, None]
-    xx = np.linspace(-1, 1, w, dtype=np.float32)[None, :]
-    shade = np.clip(1.0 - 0.075 * intensity * (xx**2 + yy**2), 0.7, 1.0)
-    img *= shade
+    img *= _vignette(h, w, intensity)
 
     return np.clip(img, 0, 255).astype(np.uint8)
