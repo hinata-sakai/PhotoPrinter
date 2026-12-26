@@ -39,13 +39,25 @@ class VideoSource:
         self.width = width
         self.height = height
         self.cap = None
+        self.picam2 = None
         self.still = None
         if mode == "camera":
-            self.cap = cv2.VideoCapture(0)
-            if not self.cap.isOpened():
-                raise RuntimeError("Camera could not be opened. Check permissions/devices.")
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            try:
+                from picamera2 import Picamera2
+            except ImportError:
+                self.cap = cv2.VideoCapture(0)
+                if not self.cap.isOpened():
+                    raise RuntimeError("Camera could not be opened.")
+                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            else:
+                self.picam2 = Picamera2()
+                config = self.picam2.create_video_configuration(
+                    main={"size": (width, height), "format": "RGB888"},
+                    buffer_count=4
+                )
+                self.picam2.configure(config)
+                self.picam2.start()
         elif mode == "image":
             if not image_path.is_file():
                 raise FileNotFoundError(f"Image not found: {image_path}")
@@ -68,6 +80,9 @@ class VideoSource:
             return demo_frame(frame_count, self.width, self.height)
         if self.mode == "image":
             return self.still.copy()
+        if self.picam2 is not None:
+            frame = self.picam2.capture_array("main")
+            return fit_to_canvas(frame, self.width, self.height)
         ok, frame = self.cap.read()
         if not ok:
             return None
@@ -76,3 +91,6 @@ class VideoSource:
     def close(self):
         if self.cap is not None:
             self.cap.release()
+        if self.picam2 is not None:
+            self.picam2.stop()
+            self.picam2.close()
